@@ -16,8 +16,9 @@ name: Ingest Documents
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 17 28-31 * *'  # UTC 候補日：28/29/30/31 の 17:00 UTC
+  # 月次 cron は停止中。再構築時に下の 2 行のコメントを外して戻す（docs/operation-guide.md Part 1 §9 参照）
+  # schedule:
+  #   - cron: '0 17 28-31 * *'  # UTC 候補日：28/29/30/31 の 17:00 UTC
 
 # 同一グループの実行を直列化（cancel-in-progress: false で先行ジョブを中断しない）
 concurrency:

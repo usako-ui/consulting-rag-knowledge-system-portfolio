@@ -61,8 +61,8 @@ flowchart LR
 ### 2. リポジトリのクローンと依存インストール
 
 ```bash
-git clone https://github.com/usako-ui/consulting-rag-knowledge-system-dev.git
-cd consulting-rag-knowledge-system-dev
+git clone https://github.com/usako-ui/consulting-rag-knowledge-system-portfolio.git
+cd consulting-rag-knowledge-system-portfolio
 npm install
 cp .env.example .env
 ```
@@ -103,6 +103,17 @@ supabase/migrations/
 ```
 
 各ファイルの内容を SQL Editor にコピー＆ペーストして「Run」を押してください。**上から順に1ファイルずつ実行してください。**
+
+> **手作業は不要な項目：** 以下はすべてマイグレーションで作成されます。Dashboard で個別に作成しないでください（二重作成でエラーになります）。
+>
+> | 項目 | 作成するマイグレーション | 設定値 |
+> |---|---|---|
+> | 拡張機能 `vector`（pgvector） | `20260928000001_init_extensions_and_enums.sql` | public スキーマに作成 |
+> | Storage バケット `rag-documents` | `20261007000002_add_storage_columns.sql` | 非公開・上限 20971520 バイト（20MB）・PDF / Word（.docx）のみ |
+> | Storage ポリシー `rag_documents_deny_direct_access` | `20261007000004_storage_rls.sql` | anon / authenticated からの直接アクセスを拒否（アップロードは署名付き URL 経由） |
+> | ベクトル検索インデックス `document_chunks_embedding_idx` | `20260928000002_create_tables.sql` | ivfflat・`lists = 100`（データ登録後の再作成は行っていない。構築時もこのままでよい） |
+>
+> **要確認：** Supabase Auth の Dashboard 設定（新規サインアップの可否・パスワードポリシー等）は、記録がなく照合もできていません。ユーザーは管理画面から `auth.admin.createUser`（メール確認済みで作成）で登録するため、メール確認・リダイレクト URL の設定は不要と想定しています。
 
 ---
 
@@ -171,6 +182,8 @@ GEMINI_API_KEY=（Gemini APIキー）
 SLACK_BOT_TOKEN=（Slack Bot User OAuth Token）
 SLACK_SIGNING_SECRET=（Slack Signing Secret）
 WEB_APP_URL=（VercelデプロイURL。ローカル確認時は http://localhost:3000）
+GITHUB_DISPATCH_TOKEN=（GitHub Fine-grained PAT。§9 参照）
+GITHUB_REPO=usako-ui/consulting-rag-knowledge-system-portfolio
 ```
 
 > `.env` ファイルは Git にコミットしない（`.gitignore` で除外済み）。誤ってコミットした場合はキーを即時無効化してください。
@@ -187,8 +200,16 @@ npm run dev
 ### 7. Vercelへのデプロイと環境変数設定
 
 1. Vercel（vercel.com）で「New Project」→ GitHub リポジトリを選択してデプロイ
-2. デプロイ完了後、**Project Settings → Environment Variables** に `.env` の全項目を登録
-3. 再デプロイ（Redeploy）を実行して環境変数を反映
+2. **Root Directory は `/`（リポジトリ直下）**のままにする（`demo/` はデモサイト用で、本体アプリではない）
+3. デプロイ完了後、**Project Settings → Environment Variables** に `.env` の全項目を登録。特に以下は登録漏れに注意：
+
+| 環境変数 | 値 | 備考 |
+|---|---|---|
+| `WEB_APP_URL` | `https://（VercelのURL）` | **Vercel では localhost 不可**（起動時にエラーになる） |
+| `GITHUB_DISPATCH_TOKEN` | GitHub Fine-grained PAT（§9） | Webアップロード後の取り込み起動に使用。Vercel の環境変数として登録する |
+| `GITHUB_REPO` | `usako-ui/consulting-rag-knowledge-system-portfolio` | 取り込み workflow を起動するリポジトリ |
+
+4. 再デプロイ（Redeploy）を実行して環境変数を反映
 
 ---
 
@@ -206,21 +227,44 @@ Vercel の URL が確定したら実施：
 
 ### 9. GitHub Secretsの設定
 
-**用途：Webアップロード後の自動取り込み起動・管理者による手動起動に使用します。**
-月次 cron はスケジュール自動実行のため PAT は不要ですが、アップロード直後の即時処理には以下の登録が必要です。
+**用途：取り込み workflow（`.github/workflows/ingest.yml`）が Supabase・Gemini に接続するために使用します。** Webアップロード後の即時取り込み・管理者による手動起動・月次 cron のすべてがこの workflow を使います。
 
-**場所：** GitHubリポジトリ → Settings → Secrets and variables → Actions → New repository secret
+**場所：** GitHubリポジトリ → Settings → Secrets and variables → Actions
+
+**Secrets（Secrets タブ → New repository secret）**
 
 | Secret名 | 値 | 備考 |
 |---|---|---|
 | `SUPABASE_URL` | Supabase Project URL | — |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service_role key | — |
+| `SUPABASE_PUBLISHABLE_KEY` | Supabase anon public key | workflow 内で `NEXT_PUBLIC_SUPABASE_ANON_KEY` として使用 |
 | `GEMINI_API_KEY` | Gemini APIキー | — |
-| `GITHUB_DISPATCH_TOKEN` | GitHub Fine-grained Personal Access Token | **30日で自動失効。期限切れになるとWebアップロード後に「待機中」のまま処理が始まらなくなる** |
+
+**Variables（Variables タブ → New repository variable）**
+
+| Variable名 | 値 | 備考 |
+|---|---|---|
+| `AUDIT_CLEANUP_DRY_RUN` | `true`（初期）／`false`（実削除） | 未登録時は `true` 扱い。期限切れ監査ログの自動削除を有効にする場合のみ `false` に変更 |
+
+> **`GITHUB_DISPATCH_TOKEN` は GitHub Secrets ではなく Vercel の環境変数です（§7）。** Webアプリ（Vercel）が GitHub API を呼んで workflow を起動するために使います。
 
 GitHub PAT（個人アクセストークン）の発行：GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens
 - 対象リポジトリ限定
 - 権限：Actions（Read & Write）のみ
+- **30日で自動失効。期限切れになるとWebアップロード後に「待機中」のまま処理が始まらなくなる**（再発行して Vercel の環境変数を更新 → Redeploy）
+
+**ブランチ名：** Webアプリは workflow を `main` ブランチで起動します（`ref: 'main'`）。リポジトリのデフォルトブランチが `main` であることを確認してください。
+
+**月次 cron を戻す：** 現在 `ingest.yml` の `schedule:` はコメントアウトしています。月次の自動取り込みを使う場合は、以下の 2 行のコメント（`# `）を外して commit・push してください。
+
+```yaml
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 17 28-31 * *'  # UTC 候補日：28/29/30/31 の 17:00 UTC
+```
+
+**`testdocs/` フォルダ：** 取り込みスクリプト（`npm run ingest`）は `testdocs/` が存在しないとエラー終了し、Webアップロード分の取り込みも実行されません。リポジトリに `testdocs/.gitkeep`（空ファイル）を追加して commit・push してください（`.gitignore` で `.gitkeep` は除外対象外になっています）。
 
 ---
 
@@ -235,6 +279,32 @@ GitHub PAT（個人アクセストークン）の発行：GitHub → Settings �
 | 5 | 検索して出典付きの回答が返る | 回答カードと出典カードが表示される |
 | 6 | Slackで `@ボット名 テスト` と送って回答が返る | 30秒以内に返答が届く |
 | 7 | GitHub Actions が正常に実行できる | Actions → `ingest.yml` が緑になる |
+
+---
+
+### 11. 復元手順（要点）
+
+このリポジトリのコードから、新しい環境に本体アプリを構築し直すときの流れです。詳細は各節を参照してください。
+
+| # | 作業 | 参照 |
+|---|---|---|
+| 1 | Supabase で新規プロジェクトを作成 | §3 |
+| 2 | `supabase/migrations/` を番号順に全件実行 | §3 |
+| 3 | Gemini APIキー・Slack App（Bot Token / Signing Secret）・GitHub PAT を新しく発行 | §4・§5・§9 |
+| 4 | Vercel で新規プロジェクトを作成（Root Directory：`/`） | §7 |
+| 5 | Vercel に環境変数を登録して Redeploy。GitHub Secrets / Variables も登録 | §6・§7・§9 |
+| 6 | 初期管理者を作成 | §3.5 |
+| 7 | Slack Events の Request URL を新しい Vercel URL に更新 | §8 |
+| 8 | 動作確認チェックリストを実施 | §10 |
+
+**復元しても戻らないもの（作り直しが必要）**
+
+| 項目 | 内容 |
+|---|---|
+| 資料 | 登録済みの文書・チャンク・Embedding。資料を再アップロードする |
+| ユーザー | 管理者・一般ユーザーのアカウント。§3.5 と管理画面から再登録する |
+| Slack 設定 | Slack App・ワークスペースへのインストール・チャンネル招待 |
+| 本体 URL | Vercel の URL は新しくなる。`WEB_APP_URL` と Slack Events URL を更新する |
 
 ---
 
@@ -660,7 +730,7 @@ Slack上のボット投稿を削除する手順：
 | **同じ内容のファイルは重複登録されない** | 内容を変更せずに同じファイルを再アップロードした場合、「同じ内容の資料が既に登録されていました（重複登録は防止されました）」と表示され、取り込みは行われない（重複防止機能） | ファイルの内容を更新してから再アップロードする |
 | **Slackボットの応答は最大30秒** | 処理が30秒を超えた場合は「Webサイトでご確認ください」案内が届く | Webサイトから同じ内容を検索する |
 | **登録されていない情報には回答しない** | 社内文書に記載のない情報・最新ニュース・一般的な質問には「見つかりませんでした」と返答する（推測回答はしない） | 対象の情報が含まれる文書を先にアップロードする |
-| **試運転モード中（DRY_RUN）はログが自動削除されない** | 現在は `AUDIT_CLEANUP_DRY_RUN=true` で動作中。ログが実際には削除されない | 本番運用開始時に開発担当者が設定を変更する |
+| **試運転モード中（DRY_RUN）はログが自動削除されない** | 既定値は `AUDIT_CLEANUP_DRY_RUN=true`（再構築時の初期状態）。ログが実際には削除されない | 実削除を有効にする場合は、開発担当者が Variable を `false` に変更する（§9） |
 
 ---
 
