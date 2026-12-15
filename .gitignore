@@ -99,3 +99,6 @@ docs/internal-portfolio-check.md
 # 講座用提出資料・記事下書き（GitHub公開対象外）
 docs/phase2-proposal.md
 docs/article-draft.md
+
+# 内部資料のまとめ場所（開発版・内部資料フォルダから移したもの。公開リポジトリに含めない）
+docs-internal/
