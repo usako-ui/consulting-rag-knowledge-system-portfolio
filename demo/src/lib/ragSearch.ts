@@ -1,8 +1,11 @@
 import { GEMINI_CONFIG } from '@/config/geminiConfig'
 import { knowledgeBase } from '@/data/knowledgeBase'
 import {
+  GEMINI_FAILURE_MESSAGES,
   GeminiCallError,
+  GeminiHttpError,
   callGeminiWithFallback,
+  classifyGeminiError,
   fetchAvailableModels,
   fetchGenerateContent,
   type GeminiFailureKind,
@@ -73,15 +76,17 @@ export class GeminiError extends Error {
   }
 }
 
-function buildGeminiError(status: number, body: unknown, context: string): GeminiError {
-  const msg = (body as { error?: { message?: string } })?.error?.message ?? ''
-  if (status === 401 || status === 403)
-    return new GeminiError('auth', `APIキーが無効または権限がありません。Google AI StudioでGemini APIが有効か確認してください。（${context} ${status}）`)
-  if (status === 429)
-    return new GeminiError('quota', `APIの利用上限に達しました。しばらく待ってから再試行してください。（${context} ${status}）`)
-  if (status === 404)
-    return new GeminiError('model', `モデルが利用できません。このAPIキーでGemini APIが有効か確認してください。（${context} ${status}）`)
-  return new GeminiError('unknown', `${context}でエラーが発生しました: ${msg || status}`)
+/**
+ * 埋め込みの失敗を、回答と同じ共通部品の案内文（原因が分かる日本語）にそろえる。
+ * 状態コードや Google の返した原文は画面に出さない（見る人には分かりにくく、URL などが混ざることがあるため）
+ */
+function buildGeminiError(status: number, body: unknown): GeminiError {
+  const error = (body as { error?: { status?: string; details?: { reason?: string }[] } })?.error
+  const reason = [error?.status ?? '', ...(error?.details ?? []).map(d => d.reason ?? '')].join(' ')
+  // 埋め込みは1回だけ呼ぶため、403 はモデルではなくキーの権限の問題と見る（部品で全部 403 の時と同じ扱い）
+  const kind: GeminiFailureKind =
+    status === 403 ? 'invalid_key' : classifyGeminiError(new GeminiHttpError(status, reason), false)
+  return new GeminiError(FAILURE_CODE[kind], GEMINI_FAILURE_MESSAGES[kind])
 }
 
 async function embedText(
@@ -99,17 +104,17 @@ async function embedText(
       taskType,
     }),
   }).catch(() => {
-    throw new GeminiError('cors', 'ネットワークエラー: ブラウザからGemini APIへの接続に失敗しました。')
+    throw new GeminiError('cors', GEMINI_FAILURE_MESSAGES.network)
   })
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    throw buildGeminiError(res.status, body, '埋め込み')
+    throw buildGeminiError(res.status, body)
   }
 
   const data = await res.json() as { embedding?: { values?: number[] } }
   const values = data?.embedding?.values
-  if (!values?.length) throw new GeminiError('unknown', '埋め込みベクトルが取得できませんでした。')
+  if (!values?.length) throw new GeminiError('unknown', GEMINI_FAILURE_MESSAGES.bad_response)
   return values
 }
 
