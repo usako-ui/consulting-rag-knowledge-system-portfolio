@@ -1,7 +1,61 @@
 import { GEMINI_CONFIG } from '@/config/geminiConfig'
 import { knowledgeBase } from '@/data/knowledgeBase'
+import {
+  GeminiCallError,
+  callGeminiWithFallback,
+  fetchAvailableModels,
+  fetchGenerateContent,
+  type GeminiFailureKind,
+} from '@/lib/gemini-model'
 
-const { apiBase, embeddingModel, chatModel, rag } = GEMINI_CONFIG
+const { apiBase, embeddingModel, rag } = GEMINI_CONFIG
+
+// モデルが切り替わっても答えの形が崩れないよう、JSON の形を API 側で縛る。
+// 別名（-latest）は予告なく新しいモデルへ切り替わるため（模擬案件の決定 2026-12-14）
+const RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    answerable: { type: 'BOOLEAN' },
+    answer: { type: 'STRING' },
+    usedSourceIds: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+  required: ['answerable', 'answer', 'usedSourceIds'],
+} as const
+
+/**
+ * このキーで一覧に載っているモデル（画面を開いている間だけ覚える）。
+ * 一覧の取得は1往復増えるため、同じキーでは1回だけにする。
+ * キーはメモリにだけ置き、保存・送信はしない（再読み込みで消える）。
+ */
+let availableModelsCache: { apiKey: string; models: Promise<Set<string> | null> } | null = null
+
+function getAvailableModels(apiKey: string): Promise<Set<string> | null> {
+  if (availableModelsCache?.apiKey !== apiKey) {
+    const models = fetchAvailableModels(apiKey).then(result => {
+      // 取れなかった時は覚えない（一時的な失敗のことがあるため、次の質問で取り直す）
+      if (result === null && availableModelsCache?.models === models) availableModelsCache = null
+      return result
+    })
+    availableModelsCache = { apiKey, models }
+  }
+  return availableModelsCache.models
+}
+
+/**
+ * 共通部品の失敗の種類を、画面側が使う GeminiError の code に合わせる。
+ * 混雑・時間切れ・送り方・読み取れない応答は、既存の code に当てはまるものがないため 'unknown' にまとめる
+ * （画面は code ではなく案内文を出すため。code で分ける時は種類を足す）
+ */
+const FAILURE_CODE: Record<GeminiFailureKind, GeminiError['code']> = {
+  invalid_key: 'auth',
+  quota: 'quota',
+  model_unavailable: 'model',
+  network: 'cors',
+  busy: 'unknown',
+  timeout: 'unknown',
+  bad_request: 'unknown',
+  bad_response: 'unknown',
+}
 
 export type RagResult = {
   answerable: boolean
@@ -114,40 +168,46 @@ ${context}
 - answerable が false の場合、answer は「この質問に関する情報は社内文書に見当たりませんでした」とし、usedSourceIds は [] にする
 - usedSourceIds には回答の根拠として実際に使用した文書の id のみ含める（検索上位であっても使用しなかったものは含めない）`
 
-  const genUrl = `${apiBase}/${chatModel}:generateContent`
-  const genRes = await fetch(genUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: rag.temperature,
-        maxOutputTokens: rag.maxOutputTokens,
-        responseMimeType: 'application/json',
-      },
-    }),
-  }).catch(() => {
-    throw new GeminiError('cors', 'ネットワークエラー: ブラウザからGemini APIへの接続に失敗しました。')
-  })
-
-  if (!genRes.ok) {
-    const body = await genRes.json().catch(() => ({}))
-    throw buildGeminiError(genRes.status, body, '生成')
-  }
-
-  const genData = await genRes.json() as {
-    candidates?: { content?: { parts?: { text?: string }[] } }[]
-  }
-  const raw = genData?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
-  if (!raw) throw new GeminiError('unknown', '回答を取得できませんでした。')
-
+  // 回答のモデルは固定しない。新しいキーでは古いモデルが使えなくなるため、共通部品
+  // （`@/lib/gemini-model`）の候補を上から試し、使えなければ次の候補へ回す。
+  // キーはヘッダー x-goog-api-key で送る（URL に入れない）
   type GenJSON = { answerable: boolean; answer: string; usedSourceIds: string[] }
   let parsed: GenJSON
   try {
-    parsed = JSON.parse(raw) as GenJSON
-  } catch {
-    // JSON parse failure: plain text fallback（answerableとみなし出典なし）
-    return { answerable: true, main: raw.trim(), sources: [] }
+    const { result } = await callGeminiWithFallback(
+      async (model, signal) => {
+        const genData = await fetchGenerateContent(
+          apiKey,
+          model,
+          {
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: rag.temperature,
+              maxOutputTokens: rag.maxOutputTokens,
+              responseMimeType: 'application/json',
+              responseSchema: RESPONSE_SCHEMA,
+            },
+          },
+          signal,
+        ) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
+        const raw = genData?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
+        // 応答が空・JSON で読めない時は、次の候補へ回す（別名の切り替わり先が形を崩すことがあるため）
+        try {
+          const json = JSON.parse(raw) as GenJSON
+          if (typeof json?.answer !== 'string') throw new Error('shape')
+          return json
+        } catch {
+          throw new GeminiCallError('bad_response')
+        }
+      },
+      { availableModels: await getAvailableModels(apiKey) },
+    )
+    parsed = result
+  } catch (e) {
+    // 共通部品が原因を分けた案内文を持っている（キー誤り・上限・混雑・モデル非対応・通信）。
+    // 生のエラーは URL などが混ざることがあるため、画面にもコンソールにも出さない
+    if (e instanceof GeminiCallError) throw new GeminiError(FAILURE_CODE[e.kind], e.userMessage)
+    throw new GeminiError('unknown', '回答を取得できませんでした。')
   }
 
   const answerable = Boolean(parsed.answerable)
@@ -158,5 +218,5 @@ ${context}
         .map(({ chunk }) => ({ title: chunk.title, page: chunk.page }))
     : []
 
-  return { answerable, main: parsed.answer ?? raw.trim(), sources }
+  return { answerable, main: parsed.answer.trim(), sources }
 }
