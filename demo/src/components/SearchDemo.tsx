@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { knowledgeBase, SUGGESTED_QUESTIONS } from '@/data/knowledgeBase'
 import { sampleQA } from '@/data/sampleQA'
-import { embedChunks, ragSearch, GeminiError, RagResult } from '@/lib/ragSearch'
+import { clearAvailableModelsCache, embedChunks, ragSearch, GeminiError, RagResult } from '@/lib/ragSearch'
 
 // ─── 静的マッチング（3-gramでモデルなし・外部API不使用）───────────────────────
 function ngrams(str: string, n: number): string[] {
@@ -68,6 +68,7 @@ export function SearchDemo() {
 
   const clearKey = () => {
     setApiKey('')
+    clearAvailableModelsCache()
     setChunkEmbeddings(null)
     setStatus('idle')
     setResult(null)
@@ -262,10 +263,11 @@ export function SearchDemo() {
           ) : (
             <div className="flex items-center gap-3">
               <div className="flex-1 rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-slate-400">
-                設定済み（••••{apiKey.slice(-4)}）
+                設定済み（キーは表示しません）
               </div>
-              <button onClick={clearKey}
-                className="text-xs text-slate-400 hover:text-red-400 transition-colors border border-white/10 rounded-xl px-3 py-2.5 shrink-0">
+              {/* 検索中に消すと、待っている処理が古いキーでキャッシュを作り直すため押せなくする */}
+              <button onClick={clearKey} disabled={busy}
+                className="text-xs text-slate-400 hover:text-red-400 transition-colors border border-white/10 rounded-xl px-3 py-2.5 shrink-0 disabled:opacity-40">
                 クリア
               </button>
             </div>

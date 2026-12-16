@@ -44,6 +44,11 @@ function getAvailableModels(apiKey: string): Promise<Set<string> | null> {
   return availableModelsCache.models
 }
 
+/** 「クリア」の時に呼ぶ。覚えていたキーと一覧をメモリから消す */
+export function clearAvailableModelsCache(): void {
+  availableModelsCache = null
+}
+
 /**
  * 共通部品の失敗の種類を、画面側が使う GeminiError の code に合わせる。
  * 混雑・時間切れ・送り方・読み取れない応答は、既存の code に当てはまるものがないため 'unknown' にまとめる
